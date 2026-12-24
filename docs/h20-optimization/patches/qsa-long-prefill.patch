@@ -1,0 +1,62 @@
+diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+index 39a8c99b6a..0c3b4d045e 100644
+--- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
++++ b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+@@ -135,6 +135,19 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens,
+     group_size = num_q_heads // num_kv_heads
+     block_m = max(16, triton.next_power_of_2(group_size))
+     block_n, warps, stages = _get_best_config(total_q)
++    # Long Qwen4 no-prefix prefill on H20; leave paged/chunked paths and
++    # the batch-invariant reduction order on their existing configurations.
++    if (
++        2048 <= total_q <= 8192
++        and num_q_heads == 16
++        and num_kv_heads == 2
++        and head_dim == 256
++        and q.dtype == torch.bfloat16
++        and indices.shape[-1] == 2051
++        and not is_batch_invariant_mode_enabled()
++        and torch.cuda.get_device_name(q.device) == "NVIDIA H20"
++    ):
++        block_n, warps, stages = 64, 4, 2
+     out = torch.empty_like(q)
+     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
+         q,
+diff --git a/test/registered/kernels/ops/attention/qsa/test_qsa.py b/test/registered/kernels/ops/attention/qsa/test_qsa.py
+index 21214b64f4..e440fca631 100644
+--- a/test/registered/kernels/ops/attention/qsa/test_qsa.py
++++ b/test/registered/kernels/ops/attention/qsa/test_qsa.py
+@@ -50,6 +50,33 @@ BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
+ FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
+ 
+ 
++def test_qsa_long_prefill_matches_reference():
++    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
++        pytest.skip("BF16-capable CUDA GPU required")
++    from sglang.srt.layers.attention.qsa.sparse_attn import (
++        sparse_gqa_fwd_interface_triton,
++    )
++
++    n, heads, kv_heads, dim = 2048, 16, 2, 256
++    rng = torch.Generator(device="cuda").manual_seed(17)
++    opts = dict(device="cuda", dtype=torch.bfloat16, generator=rng)
++    q = torch.randn(n, heads, dim, **opts)
++    k = torch.randn(n, kv_heads, dim, **opts)
++    v = torch.randn(n, kv_heads, dim, **opts)
++    rows = torch.arange(n, device="cuda")[:, None]
++    cols = torch.arange(FINAL_TOPK, device="cuda")[None, :]
++    indices = torch.where(cols <= rows, cols, -1).int()
++    cu = torch.tensor([0, n], device="cuda", dtype=torch.int32)
++    out = sparse_gqa_fwd_interface_triton(q, k, v, n, indices, cu, dim**-0.5)
++
++    for row in (0, 15, 64, n - 1):
++        keys = k[: row + 1].float().repeat_interleave(heads // kv_heads, dim=1)
++        values = v[: row + 1].float().repeat_interleave(heads // kv_heads, dim=1)
++        scores = torch.einsum("hd,thd->ht", q[row].float(), keys) * dim**-0.5
++        ref = torch.einsum("ht,thd->hd", scores.softmax(-1), values)
++        torch.testing.assert_close(out[row].float(), ref, rtol=0.02, atol=0.008)
++
++
+ def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():
+     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+         pytest.skip("FP8-capable CUDA GPU required")

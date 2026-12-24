@@ -1,0 +1,95 @@
+diff --git a/python/sglang/srt/layers/logprob_processor.py b/python/sglang/srt/layers/logprob_processor.py
+index 435ef06535..703ee635ed 100644
+--- a/python/sglang/srt/layers/logprob_processor.py
++++ b/python/sglang/srt/layers/logprob_processor.py
+@@ -301,11 +301,32 @@ def get_top_logprobs_chunk(
+         int: Number of remaining tokens to process in next chunk
+     """
+     # Empty chunks still walk the slice to emit placeholder entries.
++    rows_avail = logprobs.shape[0]
++    first = 0
+     if candidates is not None:
+         values_tensor, indices_tensor = candidates
+     else:
++        max_k = max(top_k_nums)
++        if (
++            log_normalizer is not None
++            and precomputed_topk is None
++            and max_k > 0
++            and 0 in top_k_nums
++        ):
++            # Trim only the outer zero-k spans. One contiguous view keeps a
++            # single topk launch even for interleaved requests, without a
++            # full-vocabulary gather. Token logprobs still use every row.
++            first, last = rows_avail, 0
++            spans = _chunk_rows(pruned_lens, split_pruned_len, rows_avail)
++            for k, (lo, hi, _) in zip(top_k_nums, spans):
++                if k and hi > lo:
++                    first = min(first, lo)
++                    last = hi
++            logprobs = logprobs[first:last]
++            row_max, row_log_sum = log_normalizer
++            log_normalizer = row_max[first:last], row_log_sum[first:last]
+         values_tensor, indices_tensor = _top_logprobs(
+-            logprobs, max(top_k_nums), log_normalizer, precomputed_topk
++            logprobs, max_k, log_normalizer, precomputed_topk
+         )
+     # Token ids fit int32, the flat arrays' dtype: narrowed here, on the
+     # device, they copy at half the size and need no host pass.
+@@ -316,7 +337,6 @@ def get_top_logprobs_chunk(
+     else:
+         values = values_tensor.cpu()
+         indices = indices_tensor.cpu()
+-    rows_avail = values.shape[0]
+ 
+     next_split_pruned_len = 0
+     chunk_rows = _chunk_rows(pruned_lens, split_pruned_len, rows_avail)
+@@ -333,8 +353,13 @@ def get_top_logprobs_chunk(
+ 
+         # One span per sequence: no per-row work here, and none at all for a
+         # request whose rows the scheduler assembles as arrays.
+-        val = [values[lo:hi, :k]] if hi > lo else []
+-        idx = [indices[lo:hi, :k]] if hi > lo else []
++        # Zero-width spans still carry their row count for chunk stitching.
++        if not k and hi > lo:
++            val = [values.new_empty((hi - lo, 0))]
++            idx = [indices.new_empty((hi - lo, 0))]
++        else:
++            val = [values[lo - first : hi - first, :k]] if hi > lo else []
++            idx = [indices[lo - first : hi - first, :k]] if hi > lo else []
+ 
+         # Append or extend based on whether the sequence was split across chunks
+         # Split-sequence continuations extend; everyone else owns a fresh
+diff --git a/test/registered/unit/layers/test_logprob_fast_input.py b/test/registered/unit/layers/test_logprob_fast_input.py
+index 4d976d07a3..f7b409fb43 100644
+--- a/test/registered/unit/layers/test_logprob_fast_input.py
++++ b/test/registered/unit/layers/test_logprob_fast_input.py
+@@ -193,6 +193,28 @@ class TestFastInputLogprobs(CustomTestCase):
+     def test_fast_matches_reference_fp32(self):
+         self._sweep(torch.float32, rtol=1e-5, atol=1e-5)
+ 
++    def test_mixed_topk_preserves_split_and_empty_spans(self):
++        torch.manual_seed(42)
++        proc = InputLogprobProcessor(vocab_size=37)
++        batch = _build_batch(
++            [(6, 1), (2, 2), (8, 0), (4, 1), (5, 0), (7, 0)], torch.float32, vocab=37
++        )
++        for ks in ([0, 16, 0, 0, 0, 0], [0, 0, 16, 0, 9, 0], [0, 0, 0, 9, 0, 0]):
++            batch[-1].top_logprobs_nums = ks
++            for chunk_size in (None, 4, 7, 12):
++                ref, _ = _run(proc, batch, False, chunk_size)
++                got, _ = _run(proc, batch, True, chunk_size)
++                self.assertEqual(got.top_logprobs_idx, ref.top_logprobs_idx)
++                _assert_nested_close(
++                    self,
++                    ref.top_logprobs_val,
++                    got.top_logprobs_val,
++                    str(ks),
++                    1e-5,
++                    1e-5,
++                )
++                torch.testing.assert_close(got.token_logprobs, ref.token_logprobs)
++
+     def test_fast_matches_float64_truth_bf16(self):
+         # bf16 log_softmax rounds near-ties together, so the reference path's
+         # top-k ORDER is not reproducible from raw logits; validate the fast

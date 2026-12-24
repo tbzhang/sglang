@@ -1,0 +1,57 @@
+diff --git a/test/registered/kernels/ops/moe/test_moe_sum_add_shared.py b/test/registered/kernels/ops/moe/test_moe_sum_add_shared.py
+new file mode 100644
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_moe_sum_add_shared.py
+@@ -0,0 +1,52 @@
++import pytest
++import torch
++
++from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
++    moe_sum_add_shared,
++    moe_sum_reduce_triton,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++
++
++@pytest.mark.parametrize("tokens,hidden", [(0, 1280), (1, 1280), (1, 129), (3, 191)])
++def test_sum_add_shared(tokens, hidden):
++    gen = torch.Generator(device="cuda").manual_seed(19)
++    kw = dict(device="cuda", dtype=torch.bfloat16, generator=gen)
++    routed = torch.randn((tokens, 6, hidden), **kw)
++    residual = torch.randn((tokens, hidden), **kw)
++    # This tie distinguishes rounding the routed sum before vs after the add.
++    routed[:, :, 0] = 0
++    routed[:, 0, 0] = 1
++    routed[:, 1, 0] = 1 / 256
++    residual[:, 0] = -1
++    saved = residual.clone()
++    out = moe_sum_add_shared(routed, residual)
++    ref = torch.zeros_like(residual, dtype=torch.float32)
++    for k in range(6):
++        ref += routed[:, k].float()
++    ref = ref.bfloat16() + residual
++    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
++    assert torch.equal(residual, saved)
++    if tokens:
++        unfused = torch.empty_like(residual)
++        moe_sum_reduce_triton(routed, unfused, 1.0)
++        assert torch.equal(
++            out.view(torch.int16), (unfused + residual).view(torch.int16)
++        )
++        assert out.data_ptr() != residual.data_ptr()
++
++
++def test_replay_with_updated_inputs():
++    routed = torch.zeros((1, 6, 1280), device="cuda", dtype=torch.bfloat16)
++    shared = torch.ones_like(routed[:, 0])
++    moe_sum_add_shared(routed, shared)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = moe_sum_add_shared(routed, shared)
++    for value in (1, -2):
++        routed.fill_(value)
++        shared.fill_(2 * value)
++        graph.replay()
++        assert torch.equal(out, torch.full_like(out, 8 * value))

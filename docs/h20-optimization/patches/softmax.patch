@@ -1,0 +1,16 @@
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+index 28a04950d9..6f07d21f00 100644
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -300,7 +300,10 @@ class Sampler(nn.Module):
+                         logprobs_via_logsoftmax_kernel = (
+                             torch.nn.functional.log_softmax(logits, dim=-1)
+                         )
+-                    logits[:] = torch.softmax(logits, dim=-1)
++                    if logits.is_cuda and logits.is_contiguous():
++                        torch.softmax(logits, dim=-1, out=logits)
++                    else:
++                        logits[:] = torch.softmax(logits, dim=-1)
+                 else:
+                     if need_log_softmax:
+                         # Derive returned logprobs from F.log_softmax on a separate
