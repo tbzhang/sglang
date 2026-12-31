@@ -118,6 +118,7 @@ class TestVisionRoPE(CustomTestCase):
             (37, 16, 16, 72, torch.bfloat16, torch.bfloat16, False),
             (3800, 16, 16, 72, torch.bfloat16, torch.float32, False),
             (256, 16, 16, 64, torch.bfloat16, torch.float32, True),
+            (1521, 16, 16, 64, torch.bfloat16, torch.float32, False),
             (192, 16, 16, 80, torch.float16, torch.float32, False),
             (128, 12, 12, 96, torch.float16, torch.float16, True),
             (320, 16, 16, 128, torch.bfloat16, torch.bfloat16, True),
@@ -178,6 +179,16 @@ class TestVisionRoPE(CustomTestCase):
                     atol, rtol = eps, eps
                 torch.testing.assert_close(actual_q, expected_q, rtol=rtol, atol=atol)
                 torch.testing.assert_close(actual_k, expected_k, rtol=rtol, atol=atol)
+
+                exact_q, exact_k = apply_fused_qk_neox_rope(
+                    q, k, cos, sin, match_eager=True
+                )
+                for actual, expected in ((exact_q, expected_q), (exact_k, expected_k)):
+                    self.assertTrue(
+                        torch.equal(
+                            actual.view(torch.uint8), expected.view(torch.uint8)
+                        )
+                    )
 
     def test_vision_neox_rope_cuda_graph_capture_and_replay(self):
         torch.manual_seed(11)

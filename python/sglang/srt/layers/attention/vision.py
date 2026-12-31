@@ -1508,14 +1508,19 @@ def apply_rotary_pos_emb_vision(
     *,
     use_eager: bool = False,
     allow_fused: bool = True,
+    match_eager: bool = False,
     eager_fn: Callable[
         [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         Tuple[torch.Tensor, torch.Tensor],
     ] = _apply_rotary_pos_emb_eager,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """apply NeoX vision RoPE via fused Triton on CUDA, else preserve fallback path"""
+    """Apply NeoX vision RoPE with fused Triton on supported CUDA inputs.
+
+    ``match_eager`` preserves eager FP32 rounding in the fused kernel.
+    ``use_eager`` only selects the fallback when the fused path is not used.
+    """
     if allow_fused and _is_cuda and can_use_fused_qk_neox_rope(q, k, cos, sin):
-        return apply_fused_qk_neox_rope(q, k, cos, sin)
+        return apply_fused_qk_neox_rope(q, k, cos, sin, match_eager=match_eager)
     if cos.size(-1) * 2 == q.size(-1):
         cos = torch.cat([cos, cos], dim=-1)
         sin = torch.cat([sin, sin], dim=-1)

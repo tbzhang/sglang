@@ -9,6 +9,7 @@ from torch import nn
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
+    apply_rotary_pos_emb_vision,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
@@ -29,12 +30,6 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
 
-def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    dtype = x.dtype
-    x1, x2 = x.float().chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
-
-
 class PatchEmbed(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -47,7 +42,14 @@ class PatchEmbed(nn.Module):
 def apply_vision_rotary(q, k, position_embeddings, x_shape):
     # The reference pairs the two halves of each head, with FP32 arithmetic.
     cos, sin = position_embeddings
-    return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
+    return apply_rotary_pos_emb_vision(
+        q,
+        k,
+        cos.squeeze(1),
+        sin.squeeze(1),
+        use_eager=True,
+        match_eager=True,
+    )
 
 
 class Attention(VisionAttention):

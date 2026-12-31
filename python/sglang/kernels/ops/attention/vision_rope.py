@@ -135,6 +135,8 @@ def apply_fused_qk_neox_rope(
     k: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *,
+    match_eager: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Rotate NeoX-style vision Q/K tensors in one Triton launch.
 
@@ -142,6 +144,9 @@ def apply_fused_qk_neox_rope(
     power-of-2 and non-power-of-2 even head dims (e.g. 64, 72, 80, 96, 128),
     and consumes half-width ``[T, D // 2]`` or full-width ``[T, D]`` cos/sin
     tables without duplicating them.
+
+    ``match_eager`` disables FMA contraction so each FP32 product rounds
+    before addition. Otherwise Triton's default fusion policy applies.
     """
     n_tokens, n_q_heads, head_dim = q.shape
     n_k_heads = k.shape[1]
@@ -180,6 +185,7 @@ def apply_fused_qk_neox_rope(
         K_HEAD_CONTIG=k.stride(1) == head_dim,
         COS_IS_FULL=cos.shape[1] == head_dim,
         num_warps=num_warps,
+        **({"enable_fp_fusion": False} if match_eager else {}),
     )
     return q_out, k_out
 
